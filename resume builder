@@ -1,0 +1,133 @@
+const express = require("express");
+const cors = require("cors");
+const axios = require("axios");
+require("dotenv").config(); // loads .env file for secret keys
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// ─── Middleware ───────────────────────────────
+app.use(cors());                    // allow requests from frontend
+app.use(express.json());            // parse JSON request bodies
+
+// ─── Health Check ─────────────────────────────
+app.get("/", (req, res) => {
+  res.json({ status: "ResumeForge API running", version: "1.0.0" });
+});
+
+// ─── POST /generate ───────────────────────────
+// Input:  { name, role, skills, education, experience, style }
+// Output: { resume: "AI-generated resume text..." }
+app.post("/generate", async (req, res) => {
+  const { name, role, skills, education, experience, style = "Professional" } = req.body;
+
+  // Basic validation
+  if (!name || !skills || !education) {
+    return res.status(400).json({
+      error: "Missing required fields: name, skills, education",
+    });
+  }
+
+  // Build the prompt for Claude
+  const prompt = `You are a professional resume writer. Create a polished, ${style.toLowerCase()}-style resume.
+Use clear plain-text formatting. Use dashes for bullets. Make it ATS-friendly.
+
+Name: ${name}
+${role ? `Target Role: ${role}` : ""}
+Skills: ${skills}
+Education: ${education}
+${experience ? `Experience: ${experience}` : ""}
+
+Write a complete resume with:
+1. Header (name and professional tagline)
+2. Professional Summary (3–4 sentences)
+3. Skills (organized by category)
+4. Work Experience (bullet points, quantified results)
+5. Education
+6. Projects / Certifications if relevant
+
+Do not include placeholder text like [Your Phone]. Omit any info not provided.`;
+
+  try {
+    // Call Anthropic Claude API
+    const response = await axios.post(
+      "https://api.anthropic.com/v1/messages",
+      {
+        model: "claude-sonnet-4-20250514",
+        max_tokens: 1024,
+        messages: [{ role: "user", content: prompt }],
+      },
+      {
+        headers: {
+          "x-api-key": process.env.ANTHROPIC_API_KEY,   // from .env file
+          "anthropic-version": "2023-06-01",
+          "Content-Type": "application/json",
+        },
+      }
+    );
+
+    // Extract the text from Claude's response
+    const resumeText = response.data.content[0].text;
+    res.json({ resume: resumeText });
+
+  } catch (err) {
+    // Log error details for debugging
+    console.error("Claude API error:", err.response?.data || err.message);
+    res.status(500).json({
+      error: "Failed to generate resume. Check your API key and try again.",
+      details: err.response?.data?.error?.message || err.message,
+    });
+  }
+});
+
+// ─── Razorpay Payment Route ────────────────────
+// For premium resume downloads / templates
+const Razorpay = require("razorpay"); // npm install razorpay
+
+const razorpay = new Razorpay({
+  key_id: process.env.RAZORPAY_KEY_ID,         // from .env
+  key_secret: process.env.RAZORPAY_KEY_SECRET,  // from .env
+});
+
+// Create an order (call this before showing payment button)
+app.post("/create-order", async (req, res) => {
+  const { amount } = req.body; // amount in paise (e.g. 9900 = ₹99)
+
+  try {
+    const order = await razorpay.orders.create({
+      amount: amount || 9900,          // ₹99 default
+      currency: "INR",
+      receipt: `receipt_${Date.now()}`,
+    });
+    res.json({ orderId: order.id, amount: order.amount });
+  } catch (err) {
+    console.error("Razorpay error:", err);
+    res.status(500).json({ error: "Payment order creation failed" });
+  }
+});
+
+// Verify payment signature after user pays
+const crypto = require("crypto");
+
+app.post("/verify-payment", (req, res) => {
+  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+
+  // Create HMAC signature to verify authenticity
+  const body = razorpay_order_id + "|" + razorpay_payment_id;
+  const expectedSig = crypto
+    .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+    .update(body)
+    .digest("hex");
+
+  if (expectedSig === razorpay_signature) {
+    // Payment verified — grant premium access here
+    res.json({ success: true, message: "Payment verified! Premium unlocked." });
+  } else {
+    res.status(400).json({ success: false, message: "Payment verification failed." });
+  }
+});
+
+// ─── Start Server ──────────────────────────────
+app.listen(PORT, () => {
+  console.log(`✅ ResumeForge server running on http://localhost:${PORT}`);
+});
